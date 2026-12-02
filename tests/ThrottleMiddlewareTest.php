@@ -10,8 +10,10 @@ use Componenta\Http\Middleware\Throttle\ThrottleMiddleware;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Message\StreamInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 
 final class ThrottleMiddlewareTest extends TestCase
@@ -47,6 +49,35 @@ final class ThrottleMiddlewareTest extends TestCase
         self::assertSame(204, $a->process($request, $handler)->getStatusCode());
         self::assertSame(204, $b->process($request, $handler)->getStatusCode());
         self::assertSame(429, $a->process($request, $handler)->getStatusCode());
+    }
+
+    public function testLimitedResponseWritesTheEntireBodyToAPartialStream(): void
+    {
+        $written = '';
+        $stream = $this->createStub(StreamInterface::class);
+        $stream->method('write')->willReturnCallback(static function (string $content) use (&$written): int {
+            $chunk = substr($content, 0, 6);
+            $written .= $chunk;
+            return strlen($chunk);
+        });
+        $request = (new Psr17Factory())->createServerRequest('GET', '/');
+        $handler = $this->handler();
+
+        $response = $this->deniedMiddleware($stream)->process($request, $handler);
+
+        self::assertSame('429 Too Many Requests', $written);
+        self::assertSame(429, $response->getStatusCode());
+        self::assertSame(0, $handler->calls);
+    }
+
+    public function testLimitedResponseStopsWhenItsStreamCannotMakeProgress(): void
+    {
+        $stream = $this->createStub(StreamInterface::class);
+        $stream->method('write')->willReturn(0);
+        $request = (new Psr17Factory())->createServerRequest('GET', '/');
+
+        $this->expectException(\RuntimeException::class);
+        $this->deniedMiddleware($stream)->process($request, $this->handler());
     }
 
     public function testEmptyResolverKeyIsRejected(): void
@@ -106,6 +137,17 @@ final class ThrottleMiddlewareTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
         new ThrottleMiddleware($this->limiter(), new Psr17Factory(), policy: '');
+    }
+
+    private function deniedMiddleware(StreamInterface $stream): ThrottleMiddleware
+    {
+        $response = (new Psr17Factory())->createResponse(429)->withBody($stream);
+        $factory = $this->createStub(ResponseFactoryInterface::class);
+        $factory->method('createResponse')->willReturn($response);
+        $limiter = $this->createStub(RateLimiterInterface::class);
+        $limiter->method('hit')->willReturn(new RateLimitResult(false, 1, 0, 3));
+
+        return new ThrottleMiddleware($limiter, $factory);
     }
 
     private function limiter(): RateLimiterInterface

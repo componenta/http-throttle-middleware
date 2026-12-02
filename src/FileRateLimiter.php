@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Componenta\Http\Middleware\Throttle;
 
+use Componenta\Stdlib\Exception\FileWriteExceptionInterface;
+use Componenta\Stdlib\FileWriteLock;
+use Componenta\Stdlib\FileWriter;
+
 /**
  * Atomic fixed-window limiter for cooperating processes on a local filesystem.
  * Stable per-shard locks are never removed; expired data files are pruned only
@@ -115,7 +119,13 @@ final readonly class FileRateLimiter implements RateLimiterInterface
                 throw new RateLimitStorageException('Temporary rate limit file must be in the bucket directory.');
             }
             $data = $bucket->expires . ':' . $bucket->count;
-            if (@file_put_contents($temp, $data) !== strlen($data) || !@rename($temp, $file)) {
+            try {
+                // tempnam created an empty file. The shard lock protects staging and publication.
+                FileWriter::append($temp, $data, FileWriteLock::None);
+            } catch (FileWriteExceptionInterface $error) {
+                throw new RateLimitStorageException('Could not persist rate limit bucket.', previous: $error);
+            }
+            if (!@rename($temp, $file)) {
                 throw new RateLimitStorageException('Could not persist rate limit bucket.');
             }
         } finally {

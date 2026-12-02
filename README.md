@@ -63,7 +63,7 @@ $request = $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, [
 ]);
 ```
 
-Successful responses receive `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers. Rejected responses have status `429`, body `429 Too Many Requests`, and headers `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`.
+Responses from the handler receive `X-RateLimit-Limit` and `X-RateLimit-Remaining` after the request is admitted. Rejected responses have status `429`, body `429 Too Many Requests`, and headers `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`.
 
 ## Migration and failure handling
 

@@ -30,7 +30,6 @@ use Psr\Http\Server\RequestHandlerInterface;
  *
  * @see RFC 6585 §4            - 429 Too Many Requests
  * @see RFC 9110 §10.2.3       - Retry-After
- * @see draft-ietf-httpapi-ratelimit-headers - RateLimit header fields
  */
 final class ThrottleMiddleware implements MiddlewareInterface
 {
@@ -152,8 +151,7 @@ final class ThrottleMiddleware implements MiddlewareInterface
     /**
      * Creates a 429 Too Many Requests response.
      *
-     * Per RFC 6585 §4, the server SHOULD send a Retry-After header
-     * indicating how long the client should wait before retrying.
+     * RFC 6585 §4 allows a Retry-After header with the delay before retrying.
      *
      * Per RFC 9110 §10.2.3, the Retry-After value can be either an
      * HTTP-date or a delay in seconds. We use seconds for simplicity.
@@ -172,7 +170,15 @@ final class ThrottleMiddleware implements MiddlewareInterface
             ->withHeader('X-RateLimit-Limit', (string) $result->limit)
             ->withHeader('X-RateLimit-Remaining', '0');
 
-        $response->getBody()->write('429 Too Many Requests');
+        $body = $response->getBody();
+        $remaining = '429 Too Many Requests';
+        while ($remaining !== '') {
+            $written = $body->write($remaining);
+            if ($written <= 0 || $written > strlen($remaining)) {
+                throw new \RuntimeException('Could not write the complete rate limit response body.');
+            }
+            $remaining = substr($remaining, $written);
+        }
 
         return $response;
     }

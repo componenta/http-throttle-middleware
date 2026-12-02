@@ -11,8 +11,8 @@ final class FileRateLimiterConcurrencyTest extends TestCase
 {
     public function testProcessesCannotConsumeMoreThanTheSharedQuota(): void
     {
-        if (!function_exists('proc_open') || PHP_OS_FAMILY === 'Windows') {
-            self::markTestSkipped('Requires process creation and a local POSIX filesystem.');
+        if (!function_exists('proc_open')) {
+            self::markTestSkipped('Requires process creation and a local filesystem.');
         }
         $directory = sys_get_temp_dir() . '/componenta-rate-concurrent-' . bin2hex(random_bytes(8));
         mkdir($directory, 0700);

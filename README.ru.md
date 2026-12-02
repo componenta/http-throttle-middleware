@@ -63,7 +63,7 @@ $request = $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, [
 ]);
 ```
 
-Успешные ответы получают заголовки `X-RateLimit-Limit` и `X-RateLimit-Remaining`. Отклоненный ответ получает статус `429`, тело `429 Too Many Requests` и заголовки `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`.
+После допуска запроса ответ обработчика получает заголовки `X-RateLimit-Limit` и `X-RateLimit-Remaining`. При отказе возвращается статус `429`, тело `429 Too Many Requests` и заголовки `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`.
 
 ## Миграция
 

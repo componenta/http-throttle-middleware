@@ -4,14 +4,7 @@ declare(strict_types=1);
 
 namespace Componenta\Http\Middleware\Throttle;
 
-/**
- * Result of a rate limit check.
- *
- * Contains all information needed to construct IETF rate limit headers
- * per the RateLimit Fields draft (draft-ietf-httpapi-ratelimit-headers).
- *
- * @see https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/
- */
+/** Result of a rate limit check and the remaining allowance in the current window. */
 final readonly class RateLimitResult
 {
     /**
