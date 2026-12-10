@@ -1,0 +1,127 @@
+<?php
+
+declare(strict_types=1);
+
+use Componenta\Http\Middleware\Throttle\FileRateLimiter;
+use Componenta\RateLimiter\Backend\FileBackend;
+use Componenta\RateLimiter\Policy\FixedWindowPolicy;
+use Componenta\RateLimiter\RateLimiter;
+use Psr\Clock\ClockInterface;
+
+/**
+ * Compare equivalent public fixed-window single-unit operations in separate
+ * processes on the same host and filesystem. No migration or internal hooks.
+ * Each timed path has warmup and verifies the decision and remaining quota.
+ */
+if (($argv[1] ?? null) === '--worker') {
+    $revision = $argv[2] ?? throw new InvalidArgumentException('Missing revision label.');
+    $root = $argv[3] ?? throw new InvalidArgumentException('Missing checkout.');
+    require $root . '/vendor/autoload.php';
+
+    $directory = sys_get_temp_dir() . '/componenta-file-bench-' . bin2hex(random_bytes(16));
+    if (!mkdir($directory, 0700)) {
+        throw new RuntimeException('Cannot create isolated benchmark directory.');
+    }
+
+    try {
+        $warmup = 100;
+        $iterations = 2000;
+        $capacity = $warmup + $iterations + 1;
+        if ($revision === 'baseline') {
+            $limiter = new FileRateLimiter($directory, static fn (): int => 100);
+            $allow = static function () use ($limiter, $capacity): array {
+                $result = $limiter->hit('allowed', $capacity, 60);
+                return [$result->allowed, $result->remaining];
+            };
+            $deny = static function () use ($limiter): array {
+                $result = $limiter->hit('denied', 1, 60);
+                return [$result->allowed, $result->remaining];
+            };
+        } elseif ($revision === 'current') {
+            $clock = new class implements ClockInterface {
+                private readonly DateTimeImmutable $instant;
+                public function __construct() { $this->instant = new DateTimeImmutable('@100'); }
+                public function now(): DateTimeImmutable { return $this->instant; }
+            };
+            $backend = new FileBackend($directory, $clock);
+            $allowed = new RateLimiter('allowed', new FixedWindowPolicy($capacity, 60_000), $backend);
+            $denied = new RateLimiter('denied', new FixedWindowPolicy(1, 60_000), $backend);
+            $allow = static function () use ($allowed): array {
+                $result = $allowed->consume('allowed');
+                return [$result->accepted, $result->snapshot->remaining];
+            };
+            $deny = static function () use ($denied): array {
+                $result = $denied->consume('denied');
+                return [$result->accepted, $result->snapshot->remaining];
+            };
+        } else {
+            throw new InvalidArgumentException('Invalid revision label.');
+        }
+        if ($deny() !== [true, 0]) {
+            throw new RuntimeException('Cannot seed the denied path.');
+        }
+        $measurements = [];
+        foreach (['allow' => $allow, 'deny' => $deny] as $path => $operation) {
+            for ($i = -$warmup; $i < $iterations; ++$i) {
+                if ($i === 0) {
+                    $start = hrtime(true);
+                }
+                $result = $operation();
+                $expected = $path === 'allow' ? [true, $iterations - $i] : [false, 0];
+                if ($result !== $expected) {
+                    throw new RuntimeException('Unexpected quota during benchmark.');
+                }
+            }
+            $measurements[$path] = (hrtime(true) - $start) / $iterations / 1000;
+        }
+        echo json_encode($measurements, JSON_THROW_ON_ERROR), PHP_EOL;
+    } finally {
+        foreach (new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        ) as $entry) {
+            $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($directory);
+    }
+    exit(0);
+}
+
+$baseline = $argv[1] ?? throw new InvalidArgumentException('Pass the baseline checkout path.');
+$current = $argv[2] ?? dirname(__DIR__);
+$roots = ['baseline' => $baseline, 'current' => $current];
+$samples = ['baseline' => [], 'current' => []];
+
+for ($round = 0; $round < 5; ++$round) {
+    $order = $round % 2 === 0 ? ['baseline', 'current'] : ['current', 'baseline'];
+    foreach ($order as $revision) {
+        $process = proc_open([PHP_BINARY, __FILE__, '--worker', $revision, $roots[$revision]], [
+            1 => ['pipe', 'w'],
+            2 => STDERR,
+        ], $pipes);
+        if (!is_resource($process)) {
+            throw new RuntimeException('Cannot start benchmark worker.');
+        }
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        if (proc_close($process) !== 0 || $output === false) {
+            throw new RuntimeException('Benchmark worker failed.');
+        }
+        $measurements = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        foreach (['allow', 'deny'] as $path) {
+            if (!isset($measurements[$path]) || !is_numeric($measurements[$path]) || $measurements[$path] <= 0) {
+                throw new RuntimeException('Invalid benchmark sample.');
+            }
+            $samples[$revision][$path][] = $measurements[$path];
+        }
+    }
+}
+
+echo "Paired fixed-window file benchmark (median of 5 fresh workers; microseconds/operation)\n";
+foreach (['allow', 'deny'] as $path) {
+    $before = $samples['baseline'][$path];
+    $after = $samples['current'][$path];
+    sort($before, SORT_NUMERIC);
+    sort($after, SORT_NUMERIC);
+    printf("%-5s baseline %.3f us current %.3f us speedup %.3fx\n", $path, $before[2], $after[2], $before[2] / $after[2]);
+}

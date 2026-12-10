@@ -19,3 +19,5 @@ Public seams: HTTP middleware `process()` with real configured core limiters (ad
 Keep the established PHPUnit runner, PHP 8.4/8.5 matrix, stable dependency policy and mutation thresholds. Move relevant file-storage behavior coverage to the backend owner; do not retain or migrate tests for a deliberately removed non-atomic cache contract. No main-branch integration or package releases during unification.
 
 The branch-specific `file-backend-integration` job in Quality CI uses an isolated Composer manifest and the exact unreleased core revision `c8a7c39b21f93a8cd8097a0e375dccab4d9c8cd4` to exercise the real FileBackend through HTTP. The production Composer manifest and stable-dependency quality workflow remain unchanged. The integration manifest and lock are generated in the runner, not shipped or published.
+
+The PHP 8.5 integration job also measures the previous HTTP file limiter and the consolidated core file limiter under identical one-unit fixed-window workloads on the same runner. The five paired fresh-process medians are informational; each worker checks all decisions and quota balances. This is not a storage durability or cross-platform benchmark.

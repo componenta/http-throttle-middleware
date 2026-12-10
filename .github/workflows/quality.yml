@@ -155,3 +155,17 @@ jobs:
         run: php vendor/bin/phpunit --configuration phpunit.xml.dist
       - name: Verify real file backend through HTTP
         run: php vendor/bin/phpunit --configuration phpunit.xml.dist integration/FileBackendHttpTest.php
+      - name: Checkout the pre-unification HTTP file backend
+        if: matrix.php == '8.5'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d62f8913f4cc66a79125744df41cd5886595385f
+          path: .integration-baseline-http
+          persist-credentials: false
+      - name: Install baseline runtime dependencies
+        if: matrix.php == '8.5'
+        working-directory: .integration-baseline-http
+        run: composer update --no-dev --no-interaction --prefer-dist --no-progress
+      - name: Compare old and consolidated file backends on the same runner
+        if: matrix.php == '8.5'
+        run: php integration/bench-file-backend.php .integration-baseline-http .
