@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use Componenta\Http\Middleware\Throttle\FileRateLimiter;
 use Componenta\RateLimiter\Backend\FileBackend;
+use Componenta\RateLimiter\Backend\InMemoryBackend;
+use Componenta\RateLimiter\BucketKey;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
 use Componenta\RateLimiter\RateLimiter;
 use Psr\Clock\ClockInterface;
@@ -72,8 +74,33 @@ if (($argv[1] ?? null) === '--worker') {
         if ($deny() !== [true, 0]) {
             throw new RuntimeException('Cannot seed the denied path.');
         }
+        $operations = ['allow' => $allow, 'deny' => $deny];
+        if ($revision === 'current') {
+            // Compare the same exhausted bucket through both public seams.
+            // Prepare identifiers and policy outside the measured region.
+            $deniedKey = BucketKey::from('denied', 'denied');
+            $deniedPolicy = new FixedWindowPolicy(1, 60_000);
+            $memory = new InMemoryBackend($clock, maxKeys: 10, maxLogEntries: 10);
+            $memoryLimiter = new RateLimiter('denied', $deniedPolicy, $memory);
+            $seed = $memoryLimiter->consume('denied');
+            if (!$seed->accepted || $seed->snapshot->remaining !== 0) {
+                throw new RuntimeException('Cannot seed the memory reference.');
+            }
+            $operations['deny-file-direct'] = static function () use ($backend, $deniedKey, $deniedPolicy): array {
+                $result = $backend->consume($deniedKey, $deniedPolicy, 1);
+                return [$result->accepted, $result->snapshot->remaining];
+            };
+            $operations['deny-memory-limiter'] = static function () use ($memoryLimiter): array {
+                $result = $memoryLimiter->consume('denied');
+                return [$result->accepted, $result->snapshot->remaining];
+            };
+            $operations['deny-memory-direct'] = static function () use ($memory, $deniedKey, $deniedPolicy): array {
+                $result = $memory->consume($deniedKey, $deniedPolicy, 1);
+                return [$result->accepted, $result->snapshot->remaining];
+            };
+        }
         $measurements = [];
-        foreach (['allow' => $allow, 'deny' => $deny] as $path => $operation) {
+        foreach ($operations as $path => $operation) {
             for ($i = -$warmup; $i < $iterations; ++$i) {
                 if ($i === 0) {
                     $start = hrtime(true);
@@ -128,7 +155,10 @@ for ($round = 0; $round < 5; ++$round) {
             throw new RuntimeException('Benchmark worker failed.');
         }
         $measurements = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
-        foreach (['allow', 'deny'] as $path) {
+        $paths = $revision === 'current'
+            ? ['allow', 'deny', 'deny-file-direct', 'deny-memory-limiter', 'deny-memory-direct']
+            : ['allow', 'deny'];
+        foreach ($paths as $path) {
             if (!isset($measurements[$path]) || !is_numeric($measurements[$path]) || $measurements[$path] <= 0) {
                 throw new RuntimeException('Invalid benchmark sample.');
             }
@@ -147,4 +177,11 @@ foreach (['allow', 'deny'] as $path) {
     sort($previous, SORT_NUMERIC);
     printf("%-5s baseline %.3f us previous-core %.3f us current %.3f us legacy speedup %.3fx core speedup %.3fx\n",
         $path, $before[2], $previous[2], $after[2], $before[2] / $after[2], $previous[2] / $after[2]);
+}
+
+echo "Denial attribution (current core; public APIs, frozen clock, medians in us/operation)\n";
+foreach (['deny', 'deny-file-direct', 'deny-memory-limiter', 'deny-memory-direct'] as $path) {
+    $values = $samples['current'][$path];
+    sort($values, SORT_NUMERIC);
+    printf("%-22s %.3f us\n", $path, $values[2]);
 }
