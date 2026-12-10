@@ -1,12 +1,6 @@
 # Componenta HTTP Throttle Middleware
 
-PSR-15 fixed-window rate limiting middleware. It limits requests per key and adds rate limit headers to successful responses or returns `429 Too Many Requests`.
-
-Use this package when an HTTP pipeline needs a simple fixed-window request limit by client IP, user id, API key, or another application-defined key.
-
-## Boundary
-
-This package only enforces request rate limits. It does not authenticate users, resolve trusted proxy headers, or provide a global config provider. If the application runs behind a proxy, place `componenta/http-trusted-proxy-middleware` before this middleware so the `client_ip` request attribute is available.
+PSR-15 rate limiting middleware using the contracts and policies from [Componenta Rate Limiter](https://github.com/componenta/rate-limiter).
 
 ## Installation
 
@@ -14,65 +8,35 @@ This package only enforces request rate limits. It does not authenticate users, 
 composer require componenta/http-throttle-middleware
 ```
 
-This package has no config provider. Register a limiter and middleware explicitly.
+Requires 64-bit PHP 8.4 or newer within the dependency constraints.
 
-## Limiters
+## Usage
 
-| Class | Storage |
-|---|---|
-| `CacheRateLimiter` | PSR-16 cache. |
-| `FileRateLimiter` | Filesystem directory. |
-
-Both implement `RateLimiterInterface::hit(string $key, int $limit, int $window): RateLimitResult`.
-
-`CacheRateLimiter` uses portable 64-character hashed PSR-16 keys. It is approximate: concurrent requests can exceed the limit because PSR-16 lacks atomic read-modify-write operations. Do not use it as a strict security boundary. Use an atomic backend for strict enforcement.
-
-`FileRateLimiter` stores buckets in a private local directory with stable per-shard locks and atomic replacement. Storage failures throw instead of allowing the request. Expired files are pruned using their stored expiry by explicit maintenance. The request path never scans the directory. A relative directory is resolved once at construction. Do not share the directory with untrusted users or use a filesystem without reliable flock and rename semantics.
-
-`RateLimitResult` contains:
-
-| Property | Meaning |
-|---|---|
-| `allowed` | Whether the request may continue. |
-| `limit` | Maximum requests in the current window. |
-| `remaining` | Remaining requests in the current window. |
-| `retryAfter` | Seconds until the window resets. |
-
-## Middleware
+Configure a core limiter with the appropriate policy and backend, then inject it:
 
 ```php
 use Componenta\Http\Middleware\Throttle\ThrottleMiddleware;
+use Componenta\RateLimiter\Policy\FixedWindowPolicy;
+use Componenta\RateLimiter\RateLimiter;
 
-$middleware = new ThrottleMiddleware(
-    limiter: $limiter,
-    responseFactory: $responseFactory,
-    limit: 60,
-    window: 60,
-);
+$limiter = new RateLimiter('http', new FixedWindowPolicy(60, 60_000), $backend);
+$middleware = new ThrottleMiddleware($limiter, $responseFactory);
 ```
 
-By default the key is `client_ip` request attribute or `REMOTE_ADDR`. A custom key resolver can use user id, API key, or another identifier.
+The backend and PSR-17 response factory are supplied by the application. Core policy durations are milliseconds. Use a shared atomic backend such as [Rate Limiter Redis](https://github.com/componenta/rate-limiter-redis) for quotas shared across workers. The in-memory backend is process-local.
 
-Per-route overrides can be passed through the `rate_limit` request attribute with positive integer `limit` and `window` keys and an optional non-empty string `policy` identifying the route quota. Use distinct policies for independently limited routes with identical settings.
+The default identity is the trusted `client_ip` request attribute or `REMOTE_ADDR`, normalized so IPv4 and IPv4-mapped IPv6 share quota. Unavailable or invalid addresses share the fallback key. A custom `keyResolver` can return a non-empty application identity (subject to the core key contract). Set trusted proxy attributes only through trusted application middleware.
+
+A trusted route may supply a configured core limiter:
 
 ```php
-$request = $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, [
-    'policy' => 'login',
-    'limit' => 10,
-    'window' => 60,
-]);
+$request = $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, $loginLimiter);
 ```
 
-Responses from the handler receive `X-RateLimit-Limit` and `X-RateLimit-Remaining` after the request is admitted. Rejected responses have status `429`, body `429 Too Many Requests`, and headers `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`.
+Use distinct core namespaces for independent quotas. A route limiter replaces the default limiter for that request; absence or null uses the default. Invalid attributes and limiter failures propagate, without allowing the request or retrying consumption.
 
-## Migration and failure handling
+On admission the handler runs once and the response receives `X-RateLimit-Limit` and `X-RateLimit-Remaining` from the core snapshot. On denial the handler is not called; the middleware returns 429, `Cache-Control: no-store`, quota headers, and `Retry-After` rounded upward to whole seconds. Do not share personalized quota headers through a response cache.
 
-This update changes the bucket storage format and cache keys, resetting old quotas. Deploy consistently across workers; retire old files separately. Configure an application error handler for `RateLimitStorageException`; choose any fail-open behavior explicitly at the application boundary. `X-RateLimit-*` are legacy fields, not the IETF RateLimit draft. Responses with status 429 include `Cache-Control: no-store`.
+The package contains no separate rate limiter or storage implementation. The former non-atomic PSR-16 limiter is not supported. The local-file backend migration is tracked separately in [the unification plan](docs/rate-limiter-unification.md); the branch is not a release.
 
-Run tests with `composer test`.
-
-Set the optional middleware `policy:` name when independent middleware instances share a limiter and have identical limit/window settings. Route policy identifiers are nested under that name. A custom key resolver must return a non-empty string. IPv4 and IPv4-mapped IPv6 client addresses share a quota.
-
-## File storage maintenance
-
-Schedule `$limiter->collectExpired()` periodically in a separate worker or CLI job. The method returns the number of expired bucket files removed, cleans abandoned temporary writes, never deletes stable lock files, and skips busy entries. It is not called automatically by `hit()`. Configure storage capacity and monitoring according to client/key cardinality. Do not put personalized quota headers into a shared response cache, and run enforcement before any cache hit that must count against the quota.
+Run checks with `composer check`.

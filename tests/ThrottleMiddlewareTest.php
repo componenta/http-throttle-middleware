@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Componenta\Http\Middleware\Throttle\Tests;
 
-use Componenta\Http\Middleware\Throttle\RateLimiterInterface;
-use Componenta\Http\Middleware\Throttle\RateLimitResult;
 use Componenta\Http\Middleware\Throttle\ThrottleMiddleware;
+use Componenta\RateLimiter\Backend\InMemoryBackend;
+use Componenta\RateLimiter\Policy\FixedWindowPolicy;
+use Componenta\RateLimiter\RateLimiter;
+use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
-use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Psr\Clock\ClockInterface;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -21,8 +24,7 @@ final class ThrottleMiddlewareTest extends TestCase
     public function testMappedAndOrdinaryIpv4ShareQuotaAndDeniedRequestSkipsHandler(): void
     {
         $factory = new Psr17Factory();
-        $limiter = $this->limiter();
-        $middleware = new ThrottleMiddleware($limiter, $factory, limit: 1, window: 60);
+        $middleware = new ThrottleMiddleware($this->limiter(), $factory);
         $handler = $this->handler();
         $first = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
         $second = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '::ffff:c000:201']);
@@ -41,10 +43,10 @@ final class ThrottleMiddlewareTest extends TestCase
     public function testIndependentNamedPoliciesDoNotShareQuota(): void
     {
         $factory = new Psr17Factory();
-        $limiter = $this->limiter();
+        $backend = $this->backend();
         $handler = $this->handler();
-        $a = new ThrottleMiddleware($limiter, $factory, limit: 1, policy: 'a');
-        $b = new ThrottleMiddleware($limiter, $factory, limit: 1, policy: 'b');
+        $a = new ThrottleMiddleware(new RateLimiter('a', new FixedWindowPolicy(1, 60_000), $backend), $factory);
+        $b = new ThrottleMiddleware(new RateLimiter('b', new FixedWindowPolicy(1, 60_000), $backend), $factory);
         $request = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
         self::assertSame(204, $a->process($request, $handler)->getStatusCode());
         self::assertSame(204, $b->process($request, $handler)->getStatusCode());
@@ -91,10 +93,15 @@ final class ThrottleMiddlewareTest extends TestCase
     public function testRoutePoliciesAndDefaultPolicyAreIndependent(): void
     {
         $factory = new Psr17Factory();
-        $middleware = new ThrottleMiddleware($this->limiter(), $factory, limit: 1, policy: 'global');
+        $backend = $this->backend();
+        $policy = new FixedWindowPolicy(1, 60_000);
+        $default = new RateLimiter('global', $policy, $backend);
+        $a = new RateLimiter('a', $policy, $backend);
+        $b = new RateLimiter('b', $policy, $backend);
+        $middleware = new ThrottleMiddleware($default, $factory);
         $handler = $this->handler();
         $request = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
-        foreach ([$request, $request->withAttribute('rate_limit', ['policy' => 'a']), $request->withAttribute('rate_limit', ['policy' => 'b'])] as $variant) {
+        foreach ([$request, $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, $a), $request->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, $b)] as $variant) {
             $response = $middleware->process($variant, $handler);
             self::assertSame(204, $response->getStatusCode());
             self::assertSame('1', $response->getHeaderLine('X-RateLimit-Limit'));
@@ -106,7 +113,7 @@ final class ThrottleMiddlewareTest extends TestCase
 
     public static function invalidOverrides(): iterable
     {
-        foreach (['bad', ['limit' => '1'], ['window' => '60'], ['policy' => ''], ['policy' => 1], ['limit' => 0], ['window' => 0], ['limit' => null]] as $override) {
+        foreach (['bad', ['limit' => 1], [], 1, false, new \stdClass()] as $override) {
             yield [$override];
         }
     }
@@ -115,28 +122,27 @@ final class ThrottleMiddlewareTest extends TestCase
     public function testInvalidRouteOverrideDoesNotConsumeQuota(mixed $override): void
     {
         $factory = new Psr17Factory();
-        $limiter = $this->createMock(RateLimiterInterface::class);
-        $limiter->expects(self::never())->method('hit');
+        $limiter = $this->limiter();
+        $handler = $this->handler();
         $middleware = new ThrottleMiddleware($limiter, $factory);
         $this->expectException(\InvalidArgumentException::class);
-        $middleware->process($factory->createServerRequest('GET', '/')->withAttribute('rate_limit', $override), $this->handler());
+        try {
+            $middleware->process($factory->createServerRequest('GET', '/')->withAttribute(ThrottleMiddleware::ATTR_RATE_LIMIT, $override), $handler);
+        } finally {
+            self::assertSame(1, $limiter->inspect('0.0.0.0')->remaining);
+            self::assertSame(0, $handler->calls);
+        }
     }
 
     public function testDefaultKeyPrefersTrustedAttributeAndNormalizesIpv6(): void
     {
         $factory = new Psr17Factory();
-        $limiter = $this->createMock(RateLimiterInterface::class);
-        $limiter->expects(self::once())->method('hit')->with('2001:db8::1', 60, 60)
-            ->willReturn(new RateLimitResult(true, 60, 59, 60));
+        $limiter = $this->limiter();
         $request = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1'])
             ->withAttribute('client_ip', '2001:0db8:0:0:0:0:0:1');
         self::assertSame(204, (new ThrottleMiddleware($limiter, $factory))->process($request, $this->handler())->getStatusCode());
-    }
-
-    public function testEmptyConstructorPolicyIsRejected(): void
-    {
-        $this->expectException(\InvalidArgumentException::class);
-        new ThrottleMiddleware($this->limiter(), new Psr17Factory(), policy: '');
+        self::assertSame(0, $limiter->inspect('2001:db8::1')->remaining);
+        self::assertSame(1, $limiter->inspect('192.0.2.1')->remaining);
     }
 
     private function deniedMiddleware(StreamInterface $stream): ThrottleMiddleware
@@ -144,23 +150,26 @@ final class ThrottleMiddlewareTest extends TestCase
         $response = (new Psr17Factory())->createResponse(429)->withBody($stream);
         $factory = $this->createStub(ResponseFactoryInterface::class);
         $factory->method('createResponse')->willReturn($response);
-        $limiter = $this->createStub(RateLimiterInterface::class);
-        $limiter->method('hit')->willReturn(new RateLimitResult(false, 1, 0, 3));
+        $limiter = $this->limiter();
+        self::assertTrue($limiter->consume('0.0.0.0')->accepted);
 
         return new ThrottleMiddleware($limiter, $factory);
     }
 
-    private function limiter(): RateLimiterInterface
+    private function backend(): InMemoryBackend
     {
-        return new class implements RateLimiterInterface {
-            /** @var array<string, int> */
-            private array $counts = [];
-            public function hit(string $key, int $limit, int $window): RateLimitResult
+        $clock = new class implements ClockInterface {
+            public function now(): DateTimeImmutable
             {
-                $count = $this->counts[$key] = ($this->counts[$key] ?? 0) + 1;
-                return new RateLimitResult($count <= $limit, $limit, max(0, $limit - $count), $window);
+                return new DateTimeImmutable('2026-01-01T00:00:00+00:00');
             }
         };
+        return new InMemoryBackend($clock, maxKeys: 10, maxLogEntries: 10);
+    }
+
+    private function limiter(): RateLimiter
+    {
+        return new RateLimiter('http', new FixedWindowPolicy(1, 60_000), $this->backend());
     }
 
     private function handler(): RequestHandlerInterface
