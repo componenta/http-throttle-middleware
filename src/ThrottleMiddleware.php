@@ -18,7 +18,7 @@ final class ThrottleMiddleware implements MiddlewareInterface
     /** A configured core RateLimiterInterface supplied by trusted route middleware. */
     public const string ATTR_RATE_LIMIT = 'rate_limit';
 
-    /** @param (\Closure(ServerRequestInterface): string)|null $keyResolver */
+    /** @param (\Closure(ServerRequestInterface): mixed)|null $keyResolver */
     public function __construct(
         private readonly RateLimiterInterface $limiter,
         private readonly ResponseFactoryInterface $responseFactory,
