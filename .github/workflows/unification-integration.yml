@@ -1,0 +1,72 @@
+name: Unification integration
+
+on:
+  push:
+    branches:
+      - refactor/unify-throttle-rate-limiter
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  file-backend:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: componenta/rate-limiter
+          ref: c8a7c39b21f93a8cd8097a0e375dccab4d9c8cd4
+          path: .integration-core
+          persist-credentials: false
+      - uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          extensions: mbstring, dom, ctype
+          tools: composer:2.9.8
+      - name: Verify Composer checksum
+        run: printf '%s  %s\n' '59b2c50e10cafa0d8efc19ede9a326d782f096c674a26baf98cf042ce23de890' "$(command -v composer)" | sha256sum --check
+      - name: Prepare isolated unreleased integration dependency
+        run: |
+          test "$(git -C .integration-core rev-parse HEAD)" = "c8a7c39b21f93a8cd8097a0e375dccab4d9c8cd4"
+          php -r '
+              $manifest = json_decode(file_get_contents("composer.json"), true, flags: JSON_THROW_ON_ERROR);
+              $manifest["repositories"] = [[
+                  "type" => "path",
+                  "url" => ".integration-core",
+                  "options" => ["symlink" => false, "versions" => ["componenta/rate-limiter" => "dev-unification"]]
+              ]];
+              $manifest["require"]["componenta/rate-limiter"] = "dev-unification";
+              file_put_contents("composer.integration.json", json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL);
+          '
+      - name: Install exact local core snapshot
+        env:
+          COMPOSER: composer.integration.json
+        run: composer update --no-interaction --prefer-dist --no-progress
+      - name: Verify selected integration dependency
+        run: |
+          php -r '
+              $lock = json_decode(file_get_contents("composer.integration.lock"), true, flags: JSON_THROW_ON_ERROR);
+              foreach ($lock["packages"] as $package) {
+                  if ($package["name"] === "componenta/rate-limiter") {
+                      if ($package["version"] !== "dev-unification" || $package["dist"]["type"] !== "path" || $package["dist"]["url"] !== ".integration-core") {
+                          throw new RuntimeException("Unexpected core dependency.");
+                      }
+                      exit(0);
+                  }
+              }
+              throw new RuntimeException("Core dependency not found.");
+          '
+          cmp .integration-core/src/Backend/FileBackend.php vendor/componenta/rate-limiter/src/Backend/FileBackend.php
+      - name: Run existing HTTP contract suite on unreleased core
+        run: php vendor/bin/phpunit --configuration phpunit.xml.dist
+      - name: Verify real file backend through HTTP
+        run: php vendor/bin/phpunit --configuration phpunit.xml.dist integration/FileBackendHttpTest.php
