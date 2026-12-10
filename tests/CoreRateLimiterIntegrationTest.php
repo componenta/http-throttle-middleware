@@ -10,6 +10,7 @@ use Componenta\RateLimiter\Policy\FixedWindowPolicy;
 use Componenta\RateLimiter\RateLimiter;
 use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Message\ResponseInterface;
@@ -18,7 +19,19 @@ use Psr\Http\Server\RequestHandlerInterface;
 
 final class CoreRateLimiterIntegrationTest extends TestCase
 {
-    public function testConfiguredCoreLimiterEnforcesQuotaAndRoundsRetryDelayUp(): void
+    public static function retryDelays(): iterable
+    {
+        yield 'one millisecond' => [1, '1'];
+        yield 'just below a second' => [999, '1'];
+        yield 'exactly one second' => [1000, '1'];
+        yield 'just over a second' => [1001, '2'];
+        yield 'just below two seconds' => [1999, '2'];
+        yield 'exactly two seconds' => [2000, '2'];
+        yield 'just over two seconds' => [2001, '3'];
+    }
+
+    #[DataProvider('retryDelays')]
+    public function testConfiguredCoreLimiterEnforcesQuotaAndRoundsRetryDelayUp(int $windowMilliseconds, string $retryAfter): void
     {
         $clock = new class implements ClockInterface {
             public function now(): DateTimeImmutable
@@ -27,7 +40,7 @@ final class CoreRateLimiterIntegrationTest extends TestCase
             }
         };
         $backend = new InMemoryBackend($clock, maxKeys: 10, maxLogEntries: 10);
-        $limiter = new RateLimiter('http', new FixedWindowPolicy(1, 1001), $backend);
+        $limiter = new RateLimiter('http', new FixedWindowPolicy(1, $windowMilliseconds), $backend);
         $factory = new Psr17Factory();
         $middleware = new ThrottleMiddleware($limiter, $factory);
         $request = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
@@ -46,7 +59,7 @@ final class CoreRateLimiterIntegrationTest extends TestCase
         self::assertSame('0', $accepted->getHeaderLine('X-RateLimit-Remaining'));
         $denied = $middleware->process($request, $handler);
         self::assertSame(429, $denied->getStatusCode());
-        self::assertSame('2', $denied->getHeaderLine('Retry-After'));
+        self::assertSame($retryAfter, $denied->getHeaderLine('Retry-After'));
         self::assertSame('0', $denied->getHeaderLine('X-RateLimit-Remaining'));
         self::assertSame('no-store', $denied->getHeaderLine('Cache-Control'));
         self::assertSame(1, $handler->calls);

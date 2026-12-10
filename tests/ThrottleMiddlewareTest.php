@@ -6,7 +6,9 @@ namespace Componenta\Http\Middleware\Throttle\Tests;
 
 use Componenta\Http\Middleware\Throttle\ThrottleMiddleware;
 use Componenta\RateLimiter\Backend\InMemoryBackend;
+use Componenta\RateLimiter\Exception\BackendCapacityException;
 use Componenta\RateLimiter\Policy\FixedWindowPolicy;
+use Componenta\RateLimiter\Policy\TokenBucketPolicy;
 use Componenta\RateLimiter\RateLimiter;
 use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
@@ -82,12 +84,101 @@ final class ThrottleMiddlewareTest extends TestCase
         $this->deniedMiddleware($stream)->process($request, $this->handler());
     }
 
-    public function testEmptyResolverKeyIsRejected(): void
+    public static function invalidResolverKeys(): iterable
+    {
+        yield 'empty string' => [''];
+        yield 'integer' => [42];
+        yield 'null' => [null];
+        yield 'array' => [[]];
+        yield 'boolean' => [false];
+    }
+
+    #[DataProvider('invalidResolverKeys')]
+    public function testInvalidResolverKeyIsRejected(mixed $value): void
     {
         $factory = new Psr17Factory();
-        $middleware = new ThrottleMiddleware($this->limiter(), $factory, keyResolver: static fn(): string => '');
+        $limiter = $this->limiter();
+        $handler = $this->handler();
+        $middleware = new ThrottleMiddleware($limiter, $factory, keyResolver: static fn(): mixed => $value);
         $this->expectException(\UnexpectedValueException::class);
-        $middleware->process($factory->createServerRequest('GET', '/'), $this->handler());
+        try {
+            $middleware->process($factory->createServerRequest('GET', '/'), $handler);
+        } finally {
+            self::assertSame(0, $handler->calls);
+            self::assertSame(1, $limiter->inspect('0.0.0.0')->remaining);
+        }
+    }
+
+    public function testCustomIdentitySharesQuotaAcrossDifferentAddresses(): void
+    {
+        $factory = new Psr17Factory();
+        $limiter = $this->limiter();
+        $middleware = new ThrottleMiddleware($limiter, $factory, keyResolver: static fn(): string => 'customer:42');
+        $handler = $this->handler();
+        $a = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
+        $b = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.2']);
+        self::assertSame(204, $middleware->process($a, $handler)->getStatusCode());
+        self::assertSame(429, $middleware->process($b, $handler)->getStatusCode());
+        self::assertSame(1, $handler->calls);
+        self::assertSame(0, $limiter->inspect('customer:42')->remaining);
+        self::assertSame(1, $limiter->inspect('192.0.2.1')->remaining);
+    }
+
+    public static function invalidClientAddresses(): iterable
+    {
+        yield 'invalid string' => ['not-an-address'];
+        yield 'integer' => [123];
+        yield 'array' => [[]];
+    }
+
+    #[DataProvider('invalidClientAddresses')]
+    public function testInvalidTrustedAddressUsesSharedFallback(mixed $address): void
+    {
+        $factory = new Psr17Factory();
+        $limiter = $this->limiter();
+        $middleware = new ThrottleMiddleware($limiter, $factory);
+        $handler = $this->handler();
+        $invalid = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1'])
+            ->withAttribute('client_ip', $address);
+        self::assertSame(204, $middleware->process($invalid, $handler)->getStatusCode());
+        self::assertSame(429, $middleware->process($factory->createServerRequest('GET', '/'), $handler)->getStatusCode());
+        self::assertSame(1, $handler->calls);
+        self::assertSame(1, $limiter->inspect('192.0.2.1')->remaining);
+    }
+
+    public function testBackendFailureDoesNotReachDownstreamHandler(): void
+    {
+        $factory = new Psr17Factory();
+        $limiter = new RateLimiter('http', new FixedWindowPolicy(1, 60_000), $this->backend(1));
+        self::assertTrue($limiter->consume('existing')->accepted);
+        $handler = $this->handler();
+        $middleware = new ThrottleMiddleware($limiter, $factory);
+        $request = $factory->createServerRequest('GET', '/', ['REMOTE_ADDR' => '192.0.2.1']);
+        $this->expectException(BackendCapacityException::class);
+        try {
+            $middleware->process($request, $handler);
+        } finally {
+            self::assertSame(0, $handler->calls);
+            self::assertSame(0, $limiter->inspect('existing')->remaining);
+        }
+    }
+
+    public function testNonFixedWindowPolicyIsUsedWithoutHttpSpecificReinterpretation(): void
+    {
+        $factory = new Psr17Factory();
+        $limiter = new RateLimiter('token', new TokenBucketPolicy(2, 1, 1000), $this->backend());
+        $middleware = new ThrottleMiddleware($limiter, $factory);
+        $handler = $this->handler();
+        $request = $factory->createServerRequest('GET', '/');
+        $first = $middleware->process($request, $handler);
+        self::assertSame(204, $first->getStatusCode());
+        self::assertSame('2', $first->getHeaderLine('X-RateLimit-Limit'));
+        self::assertSame('1', $first->getHeaderLine('X-RateLimit-Remaining'));
+        self::assertSame(204, $middleware->process($request, $handler)->getStatusCode());
+        $denied = $middleware->process($request, $handler);
+        self::assertSame(429, $denied->getStatusCode());
+        self::assertSame('1', $denied->getHeaderLine('Retry-After'));
+        self::assertSame(2, $handler->calls);
     }
 
     public function testRoutePoliciesAndDefaultPolicyAreIndependent(): void
@@ -156,7 +247,7 @@ final class ThrottleMiddlewareTest extends TestCase
         return new ThrottleMiddleware($limiter, $factory);
     }
 
-    private function backend(): InMemoryBackend
+    private function backend(int $maxKeys = 10): InMemoryBackend
     {
         $clock = new class implements ClockInterface {
             public function now(): DateTimeImmutable
@@ -164,7 +255,7 @@ final class ThrottleMiddlewareTest extends TestCase
                 return new DateTimeImmutable('2026-01-01T00:00:00+00:00');
             }
         };
-        return new InMemoryBackend($clock, maxKeys: 10, maxLogEntries: 10);
+        return new InMemoryBackend($clock, maxKeys: $maxKeys, maxLogEntries: 10);
     }
 
     private function limiter(): RateLimiter
