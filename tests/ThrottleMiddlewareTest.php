@@ -127,6 +127,7 @@ final class ThrottleMiddlewareTest extends TestCase
     public static function invalidClientAddresses(): iterable
     {
         yield 'invalid string' => ['not-an-address'];
+        yield 'embedded NUL' => ["192.0.2.1\0suffix"];
         yield 'integer' => [123];
         yield 'array' => [[]];
     }
