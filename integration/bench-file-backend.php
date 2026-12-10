@@ -16,7 +16,19 @@ use Psr\Clock\ClockInterface;
 if (($argv[1] ?? null) === '--worker') {
     $revision = $argv[2] ?? throw new InvalidArgumentException('Missing revision label.');
     $root = $argv[3] ?? throw new InvalidArgumentException('Missing checkout.');
-    require $root . '/vendor/autoload.php';
+    $loader = require $root . '/vendor/autoload.php';
+    if ($revision === 'previous') {
+        $core = $argv[4] ?? throw new InvalidArgumentException('Missing reference core checkout.');
+        $source = realpath($core . '/src');
+        if ($source === false) {
+            throw new RuntimeException('Reference core source does not exist.');
+        }
+        $loader->setPsr4('Componenta\\RateLimiter\\', $source);
+        if ((new ReflectionClass(FileBackend::class))->getFileName() !== $source . '/Backend/FileBackend.php'
+            || (new ReflectionClass(RateLimiter::class))->getFileName() !== $source . '/RateLimiter.php') {
+            throw new RuntimeException('Reference core source was not selected.');
+        }
+    }
 
     $directory = sys_get_temp_dir() . '/componenta-file-bench-' . bin2hex(random_bytes(16));
     if (!mkdir($directory, 0700)) {
@@ -37,7 +49,7 @@ if (($argv[1] ?? null) === '--worker') {
                 $result = $limiter->hit('denied', 1, 60);
                 return [$result->allowed, $result->remaining];
             };
-        } elseif ($revision === 'current') {
+        } elseif ($revision === 'current' || $revision === 'previous') {
             $clock = new class implements ClockInterface {
                 private readonly DateTimeImmutable $instant;
                 public function __construct() { $this->instant = new DateTimeImmutable('@100'); }
@@ -90,12 +102,20 @@ if (($argv[1] ?? null) === '--worker') {
 $baseline = $argv[1] ?? throw new InvalidArgumentException('Pass the baseline checkout path.');
 $current = $argv[2] ?? dirname(__DIR__);
 $roots = ['baseline' => $baseline, 'current' => $current];
-$samples = ['baseline' => [], 'current' => []];
+$reference = $argv[3] ?? throw new InvalidArgumentException('Pass the reference core checkout path.');
+$roots['previous'] = $current;
+$samples = array_fill_keys(array_keys($roots), []);
 
 for ($round = 0; $round < 5; ++$round) {
-    $order = $round % 2 === 0 ? ['baseline', 'current'] : ['current', 'baseline'];
+    $order = array_keys($roots);
+    // Rotate and reverse order to reduce systematic warmup and drift effects.
+    $offset = $round % count($order);
+    $order = [...array_slice($order, $offset), ...array_slice($order, 0, $offset)];
+    if ($round % 2 === 1) {
+        $order = array_reverse($order);
+    }
     foreach ($order as $revision) {
-        $process = proc_open([PHP_BINARY, __FILE__, '--worker', $revision, $roots[$revision]], [
+        $process = proc_open([PHP_BINARY, __FILE__, '--worker', $revision, $roots[$revision], $reference], [
             1 => ['pipe', 'w'],
             2 => STDERR,
         ], $pipes);
@@ -123,5 +143,8 @@ foreach (['allow', 'deny'] as $path) {
     $after = $samples['current'][$path];
     sort($before, SORT_NUMERIC);
     sort($after, SORT_NUMERIC);
-    printf("%-5s baseline %.3f us current %.3f us speedup %.3fx\n", $path, $before[2], $after[2], $before[2] / $after[2]);
+    $previous = $samples['previous'][$path];
+    sort($previous, SORT_NUMERIC);
+    printf("%-5s baseline %.3f us previous-core %.3f us current %.3f us legacy speedup %.3fx core speedup %.3fx\n",
+        $path, $before[2], $previous[2], $after[2], $before[2] / $after[2], $previous[2] / $after[2]);
 }
