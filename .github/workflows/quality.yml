@@ -95,7 +95,7 @@ jobs:
       - run: composer mutation
 
   file-backend-integration:
-    if: github.ref == 'refs/heads/refactor/shared-contracts-20261212'
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
