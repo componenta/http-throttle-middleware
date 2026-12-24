@@ -59,6 +59,7 @@ final class ThrottleMiddlewareTest extends TestCase
     {
         $written = '';
         $stream = $this->createStub(StreamInterface::class);
+        $stream->method('isWritable')->willReturn(true);
         $stream->method('write')->willReturnCallback(static function (string $content) use (&$written): int {
             $chunk = substr($content, 0, 6);
             $written .= $chunk;
@@ -77,7 +78,19 @@ final class ThrottleMiddlewareTest extends TestCase
     public function testLimitedResponseStopsWhenItsStreamCannotMakeProgress(): void
     {
         $stream = $this->createStub(StreamInterface::class);
+        $stream->method('isWritable')->willReturn(true);
         $stream->method('write')->willReturn(0);
+        $request = (new Psr17Factory())->createServerRequest('GET', '/');
+
+        $this->expectException(\RuntimeException::class);
+        $this->deniedMiddleware($stream)->process($request, $this->handler());
+    }
+
+    public function testLimitedResponseRejectsAReadOnlyBody(): void
+    {
+        $stream = $this->createStub(StreamInterface::class);
+        $stream->method('isWritable')->willReturn(false);
+        $stream->method('write')->willReturnCallback(strlen(...));
         $request = (new Psr17Factory())->createServerRequest('GET', '/');
 
         $this->expectException(\RuntimeException::class);
@@ -127,6 +140,8 @@ final class ThrottleMiddlewareTest extends TestCase
     public static function invalidClientAddresses(): iterable
     {
         yield 'invalid string' => ['not-an-address'];
+        yield 'padded IPv4' => [' 192.0.2.1 '];
+        yield 'padded mapped IPv6' => ['::ffff:192.0.2.1 '];
         yield 'embedded NUL' => ["192.0.2.1\0suffix"];
         yield 'integer' => [123];
         yield 'array' => [[]];

@@ -25,7 +25,7 @@ $middleware = new ThrottleMiddleware($limiter, $responseFactory);
 
 The backend and PSR-17 response factory are supplied by the application. Core policy durations are milliseconds. Use a shared atomic backend such as [Rate Limiter Redis](https://github.com/componenta/rate-limiter-redis) for quotas shared across workers. The in-memory backend is process-local.
 
-The default identity is the trusted `client_ip` request attribute or `REMOTE_ADDR`, normalized so IPv4 and IPv4-mapped IPv6 share quota. Unavailable or invalid addresses share the fallback key. A custom `keyResolver` can return a non-empty application identity (subject to the core key contract). Set trusted proxy attributes only through trusted application middleware.
+The default identity is the trusted `client_ip` request attribute or `REMOTE_ADDR`. [Componenta IP Address](https://github.com/componenta/ip-address) normalizes IPv4 and IPv4-mapped IPv6 to the same quota key. Missing or invalid addresses, including addresses with surrounding spaces, share the fallback key. A custom `keyResolver` can return a non-empty application identity (subject to the core key contract). Set trusted proxy attributes only through trusted application middleware.
 
 A trusted route may supply a configured core limiter:
 

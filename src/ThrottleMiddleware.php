@@ -6,6 +6,9 @@ namespace Componenta\Http\Middleware\Throttle;
 
 use Componenta\RateLimiter\RateLimiterInterface;
 use Componenta\RateLimiter\RateLimitResult;
+use Componenta\Stdlib\Exception\StreamWriteException;
+use Componenta\Stdlib\IpAddress;
+use Componenta\Stdlib\StreamWriter;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -65,17 +68,14 @@ final class ThrottleMiddleware implements MiddlewareInterface
         }
 
         $ip = $request->getAttribute('client_ip') ?? $request->getServerParams()['REMOTE_ADDR'] ?? null;
-        if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+        // Keep the HTTP input strict. IpAddress by itself accepts surrounding spaces.
+        $address = is_string($ip) && filter_var($ip, FILTER_VALIDATE_IP) !== false
+            ? IpAddress::tryFromString($ip)
+            : null;
+        if ($address === null) {
             return '0.0.0.0';
         }
-        $binary = inet_pton($ip);
-        if ($binary === false) {
-            return '0.0.0.0';
-        }
-        if (strlen($binary) === 16 && substr($binary, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
-            $binary = substr($binary, 12);
-        }
-        return inet_ntop($binary) ?: '0.0.0.0';
+        return ($address->mappedV4() ?? $address)->value;
     }
 
     /** Convert the core delay to whole seconds, rounding up (RFC 9110 §10.2.3). */
@@ -88,14 +88,10 @@ final class ThrottleMiddleware implements MiddlewareInterface
             ->withHeader('Content-Type', 'text/plain; charset=utf-8')
             ->withHeader('Retry-After', (string) $seconds);
 
-        $body = $response->getBody();
-        $remaining = '429 Too Many Requests';
-        while ($remaining !== '') {
-            $written = $body->write($remaining);
-            if ($written <= 0 || $written > strlen($remaining)) {
-                throw new \RuntimeException('Could not write the complete rate limit response body.');
-            }
-            $remaining = substr($remaining, $written);
+        try {
+            StreamWriter::write($response->getBody(), '429 Too Many Requests');
+        } catch (StreamWriteException $failure) {
+            throw $failure->getPrevious() ?? new \RuntimeException('Could not write the complete rate limit response body.');
         }
 
         return $this->addRateLimitHeaders($response, $result);
